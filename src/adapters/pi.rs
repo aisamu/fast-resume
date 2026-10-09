@@ -14,8 +14,9 @@ use crate::config;
 use crate::model::{RawAdapterStats, Session, file_mtime_seconds, file_timestamp, truncate_title};
 
 use super::shared::{
-    IncrementalParse, JsonlHealth, JsonlHealthTracker, incremental_parse_with_health,
-    incremental_scan, is_uuid_like, parse_datetime, raw_stats_for_tree,
+    IncrementalParse, JsonlHealth, JsonlHealthTracker, build_resume_command,
+    incremental_parse_with_health, incremental_scan, is_uuid_like, parse_datetime,
+    raw_stats_for_tree,
 };
 use super::{Adapter, IncrementalScan, KnownSessions, SessionCallback};
 
@@ -28,13 +29,12 @@ const READ_BUFFER_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct PiAdapter {
     sessions_dir: PathBuf,
+    agent: &'static str,
 }
 
 impl Default for PiAdapter {
     fn default() -> Self {
-        Self {
-            sessions_dir: config::pi_sessions_dir(),
-        }
+        Self::new(config::pi_sessions_dir())
     }
 }
 
@@ -55,7 +55,17 @@ impl PiAdapter {
 
     #[allow(dead_code)]
     pub fn new(sessions_dir: PathBuf) -> Self {
-        Self { sessions_dir }
+        Self {
+            sessions_dir,
+            agent: "pi",
+        }
+    }
+
+    pub(crate) fn omp(sessions_dir: PathBuf) -> Self {
+        Self {
+            sessions_dir,
+            agent: "omp",
+        }
     }
 
     fn scan_session_files(&self) -> Option<(SessionFiles, bool)> {
@@ -177,7 +187,7 @@ impl PiAdapter {
 
 impl Adapter for PiAdapter {
     fn name(&self) -> &'static str {
-        "pi"
+        self.agent
     }
 
     fn find_sessions(&self) -> Vec<Session> {
@@ -208,16 +218,15 @@ impl Adapter for PiAdapter {
     }
 
     fn resume_command(&self, session: &Session, _yolo: bool) -> Vec<String> {
+        if self.agent == "omp" {
+            return vec!["omp".to_string(), format!("--resume={}", session.id)];
+        }
         // Pi's `--session <path|id>` accepts the session ID directly (even a
         // partial UUID), and `Session.id` always holds the full UUID from the
         // `session` row. `fr` only indexes sessions under the global
         // `pi_sessions_dir()` — the same store `pi --session <id>` resolves
         // against — so no path resolution is needed here.
-        vec![
-            "pi".to_string(),
-            "--session".to_string(),
-            session.id.clone(),
-        ]
+        build_resume_command("pi", &[], false, &["--session"], &session.id)
     }
 
     fn raw_stats(&self) -> RawAdapterStats {
@@ -266,7 +275,7 @@ impl PiTranscript {
             }
             // oh-my-pi's rename record. Only user-sourced titles name the
             // session; auto and assistant titles are display text.
-            "title"
+            "title" | "title_change"
                 if row.source.as_deref() == Some("user")
                     || row.title_source.as_deref() == Some("user") =>
             {
@@ -1132,5 +1141,97 @@ mod tests {
         );
         assert_eq!(session.name, "");
         assert_eq!(session.title, "Opening prompt");
+    }
+
+    #[test]
+    fn omp_user_title_changes_keep_the_latest_user_name() {
+        let temp = tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        fs::create_dir_all(&store).unwrap();
+        write_jsonl(
+            &store.join("session_titles.jsonl"),
+            &[
+                json!({"type":"session","id":PARENT_ID,"cwd":"/repo/app","title":"task/header","titleSource":"user"}),
+                json!({"type":"message","message":{"role":"user","content":"Opening prompt"}}),
+                json!({"type":"title_change","title":"task/first","source":"user"}),
+                json!({"type":"title_change","title":"task/latest","titleSource":"user"}),
+                json!({"type":"title_change","title":"Auto summary","source":"auto"}),
+                json!({"type":"title_change","title":"Assistant summary","source":"assistant"}),
+            ],
+        );
+        let adapter = PiAdapter::omp(store);
+        let mut streamed = Vec::new();
+        let scan = adapter
+            .find_sessions_incremental_streaming(&KnownSessions::new(), &mut |session| {
+                streamed.push(session)
+            });
+        assert_eq!(scan.agent, "omp");
+        assert_eq!(streamed.len(), 1);
+        let session = &streamed[0];
+        assert_eq!(session.agent, "omp");
+        assert_eq!(session.name, "task/latest");
+        assert_eq!(session.title, "task/latest");
+        let command = vec!["omp".to_string(), format!("--resume={PARENT_ID}")];
+        assert_eq!(adapter.resume_command(session, false), command);
+        assert_eq!(adapter.resume_command(session, true), command);
+    }
+
+    #[test]
+    fn omp_auto_title_changes_do_not_create_canonical_names() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("project")).unwrap();
+        write_jsonl(
+            &temp.path().join("project/session_auto.jsonl"),
+            &[
+                json!({"type":"session","id":PARENT_ID,"title":"Auto header","titleSource":"auto"}),
+                json!({"type":"message","message":{"role":"user","content":"Opening prompt"}}),
+                json!({"type":"title_change","title":"Auto summary","source":"auto"}),
+            ],
+        );
+        let sessions = PiAdapter::omp(temp.path().to_path_buf()).find_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].name, "");
+        assert_eq!(sessions[0].title, "Opening prompt");
+    }
+
+    #[test]
+    fn omp_skips_sidechains_and_only_deletes_its_own_index_keys() {
+        let temp = tempdir().unwrap();
+        for store in [temp.path().join("flat"), temp.path().join("nested/project")] {
+            write_session_with_sidechain(&store);
+            let adapter = PiAdapter::omp(store.clone());
+            let sessions = adapter.find_sessions();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].id, PARENT_ID);
+            assert_eq!(sessions[0].agent, "omp");
+            let known = KnownSessions::from([
+                (("pi".to_string(), PARENT_ID.to_string()), 1.0),
+                (("omp".to_string(), PARENT_ID.to_string()), 1.0),
+                (("omp".to_string(), SIDECHAIN_ID.to_string()), 1.0),
+            ]);
+            let scan = adapter.find_sessions_incremental(&known);
+            assert_eq!(scan.new_or_modified.len(), 1);
+            assert_eq!(scan.deleted_ids, vec![SIDECHAIN_ID]);
+
+            let transcript = store.join(format!("2026-07-15T10-00-00-000Z_{PARENT_ID}.jsonl"));
+            let mut text = fs::read_to_string(&transcript).unwrap();
+            text.push_str("\n{\"type\":");
+            fs::write(&transcript, text).unwrap();
+            let scan = adapter.find_sessions_incremental(&known);
+            assert!(scan.new_or_modified.is_empty());
+            assert!(!scan.deleted_ids.iter().any(|id| id == PARENT_ID));
+
+            fs::remove_file(transcript).unwrap();
+            let scan = adapter.find_sessions_incremental(&known);
+            assert_eq!(scan.deleted_ids.len(), 2);
+            assert!(scan.deleted_ids.iter().any(|id| id == PARENT_ID));
+            assert!(scan.deleted_ids.iter().any(|id| id == SIDECHAIN_ID));
+        }
+        let inaccessible = temp.path().join("not-a-directory");
+        fs::write(&inaccessible, "").unwrap();
+        let known = KnownSessions::from([(("omp".to_string(), PARENT_ID.to_string()), 1.0)]);
+        let scan = PiAdapter::omp(inaccessible).find_sessions_incremental(&known);
+        assert!(scan.new_or_modified.is_empty());
+        assert!(scan.deleted_ids.is_empty());
     }
 }

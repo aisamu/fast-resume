@@ -27,11 +27,14 @@ Each adapter maps an agent-specific format into the shared `Session` model.
 | Cursor CLI | `~/.cursor/chats/*/*/store.db` | Reads session metadata and user/assistant records from Cursor's local SQLite stores |
 | Grok Build | `$GROK_HOME/sessions/<workspace>/<id>/{summary.json,updates.jsonl}` | Reads session metadata, combines streamed ACP message chunks, and applies rewind markers |
 | Kimi Code | `$KIMI_CODE_HOME/session_index.jsonl`, session `state.json`, and `agents/main/wire.jsonl` | Reads working directories, session metadata, user messages, and streamed assistant text |
+| OMP (oh-my-pi) | `$OMP_AGENT_DIR/sessions/<project>/*.jsonl` | Reuses Pi's streaming decoder for native OMP headers, user-sourced titles and title changes; excludes subagent transcripts |
 | OpenCode | SQLite or legacy split JSON | Joins sessions, messages, and text parts |
-| Pi | `~/.pi/agent/sessions/<project>/*.jsonl` | Reads session headers, user and assistant messages, names (including oh-my-pi's user-sourced titles), visible custom messages, and summaries; skips sub-agent transcripts kept in a session's own directory |
+| Pi | `~/.pi/agent/sessions/<project>/*.jsonl` | Reads session headers, user and assistant messages, names, visible custom messages, and summaries; skips subagent transcripts kept in a session's own directory |
 | Vibe | `meta.json` and `messages.jsonl` | Reads metadata, role-based content, and auto-approve state |
 
 Claude Code discovery uses `$CLAUDE_CONFIG_DIR/projects/`, defaulting to `~/.claude/projects/`. Codex discovery reads sessions and `session_index.jsonl` thread names from `$CODEX_HOME`, defaulting to `~/.codex`. Grok discovery respects `GROK_HOME`. Kimi Code discovery uses `$KIMI_CODE_HOME/sessions/`, defaulting to `~/.kimi-code/sessions/`. Pi discovery respects `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, and the global `settings.json` `sessionDir`. Project-local `sessionDir` overrides outside that configured store cannot be discovered automatically.
+
+OMP discovery reads `$OMP_AGENT_DIR/sessions/`, defaulting to `~/.omp/agent/sessions/`. It never uses Pi's native directory variable. Pi and OMP have independent stores and `(agent, id)` index identities: a matching UUID does not merge conversations or change the frontend used to resume them.
 
 The normalized model contains:
 
@@ -132,6 +135,7 @@ Each adapter returns the command needed to continue its session:
 | Cursor CLI | `agent --resume <id>` | `agent --yolo --resume <id>` |
 | Grok Build | `grok --resume <id>` | `grok --always-approve --resume <id>` |
 | Kimi Code | `kimi --session <id>` | `kimi --yolo --session <id>` |
+| OMP | `omp --resume=<id>` | No change |
 | OpenCode | `opencode <directory> --session <id>` | No change |
 | Pi | `pi --session <id>` | No change |
 | Vibe | `vibe --resume <id>` | `vibe --agent auto-approve --resume <id>` |

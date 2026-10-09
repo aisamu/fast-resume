@@ -1,3 +1,9 @@
+# Unreleased
+
+### Bug Fixes
+
+* **omp:** discover and resume OMP sessions from their own store, retaining distinct Pi/OMP identities and the latest user-set title.
+
 # [2.13.0](https://github.com/angristan/fast-resume/compare/v2.12.0...v2.13.0) (2026-09-27)
 
 

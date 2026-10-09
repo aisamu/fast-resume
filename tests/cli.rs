@@ -95,7 +95,16 @@ fn write_claude_session_in(claude_home: &Path, id: &str, directory: &str, prompt
 }
 
 fn write_pi_session(home: &Path, id: &str, directory: &str, prompt: &str) -> PathBuf {
-    let session_dir = home.join(".pi/agent/sessions/--repo-pi--");
+    write_pi_lineage_session_in(&home.join(".pi/agent"), id, directory, prompt)
+}
+
+fn write_pi_lineage_session_in(
+    agent_dir: &Path,
+    id: &str,
+    directory: &str,
+    prompt: &str,
+) -> PathBuf {
+    let session_dir = agent_dir.join("sessions/--repo-pi--");
     fs::create_dir_all(&session_dir).unwrap();
     let session_file = session_dir.join(format!("2026-07-15T10-00-00-000Z_{id}.jsonl"));
     let rows = [
@@ -105,6 +114,82 @@ fn write_pi_session(home: &Path, id: &str, directory: &str, prompt: &str) -> Pat
     ];
     write_jsonl(&session_file, &rows);
     session_file
+}
+
+#[test]
+fn pi_and_omp_stores_keep_colliding_ids_distinct() {
+    let temp = TempDir::new().unwrap();
+    let pi_root = temp.path().join("custom-pi");
+    let omp_root = temp.path().join("custom-omp");
+    let shared_id = "11111111-1111-4111-8111-111111111111";
+    let omp_only_id = "22222222-2222-4222-8222-222222222222";
+    write_pi_lineage_session_in(&pi_root, shared_id, "/repo/pi", "Pi prompt");
+    write_pi_lineage_session_in(&omp_root, shared_id, "/repo/omp", "OMP shared prompt");
+    write_pi_lineage_session_in(&omp_root, omp_only_id, "/repo/omp", "OMP-only prompt");
+    let vars = [
+        ("PI_CODING_AGENT_DIR", pi_root.as_os_str()),
+        ("OMP_AGENT_DIR", omp_root.as_os_str()),
+    ];
+    for args in [
+        &["--json", "--all"][..],
+        &["--json", "--all"][..],
+        &["--json", "--all", "--no-refresh"][..],
+    ] {
+        let (stdout, _) = assert_success(run_fr_with_env(temp.path(), args, &vars));
+        let output: Value = serde_json::from_str(&stdout).unwrap();
+        let sessions = output["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 3);
+        let session = |agent: &str, id: &str| {
+            sessions
+                .iter()
+                .find(|session| session["agent"] == agent && session["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(session("pi", shared_id)["directory"], "/repo/pi");
+        assert_eq!(
+            session("pi", shared_id)["resume_command"],
+            json!(["pi", "--session", shared_id])
+        );
+        for id in [shared_id, omp_only_id] {
+            assert_eq!(session("omp", id)["directory"], "/repo/omp");
+            assert_eq!(
+                session("omp", id)["resume_command"],
+                json!(["omp", format!("--resume={id}")])
+            );
+        }
+        assert!(
+            !sessions
+                .iter()
+                .any(|session| session["agent"] == "pi" && session["id"] == omp_only_id)
+        );
+    }
+}
+
+#[test]
+fn omp_default_store_is_independent_of_pi_native_configuration() {
+    let temp = TempDir::new().unwrap();
+    let pi_root = temp.path().join("custom-pi");
+    let id = "33333333-3333-4333-8333-333333333333";
+    write_pi_lineage_session_in(
+        &temp.path().join(".omp/agent"),
+        id,
+        "/repo/omp",
+        "OMP default prompt",
+    );
+    let (stdout, _) = assert_success(run_fr_with_env(
+        temp.path(),
+        &["--json", "--all"],
+        &[("PI_CODING_AGENT_DIR", pi_root.as_os_str())],
+    ));
+    let output: Value = serde_json::from_str(&stdout).unwrap();
+    let sessions = output["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["agent"], "omp");
+    assert_eq!(sessions[0]["id"], id);
+    assert_eq!(
+        sessions[0]["resume_command"],
+        json!(["omp", format!("--resume={id}")])
+    );
 }
 
 fn write_new_agent_sessions(home: &Path) {

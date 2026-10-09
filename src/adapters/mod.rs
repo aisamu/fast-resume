@@ -88,6 +88,7 @@ pub fn all_adapters() -> Vec<Box<dyn Adapter>> {
         Box::new(CursorAdapter::default()),
         Box::new(GrokAdapter::default()),
         Box::new(KimiAdapter::default()),
+        Box::new(PiAdapter::omp(crate::config::omp_sessions_dir())),
         Box::new(OpenCodeAdapter::default()),
         Box::new(PiAdapter::default()),
         Box::new(VibeAdapter::default()),

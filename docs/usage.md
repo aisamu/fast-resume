@@ -27,6 +27,7 @@ Filters work in the initial query and directly in the TUI search box.
 ```text
 agent:claude             # Include one agent
 agent:claude,codex       # Include multiple agents
+agent:omp                # Search OMP's separate session store
 -agent:vibe              # Exclude an agent
 agent:claude,!codex      # Include Claude and exclude Codex
 ```
@@ -131,7 +132,7 @@ Continue with the same query and filters plus `--offset <next_offset>` only whil
 
 `agents` has an entry for every agent a session's `agent` can name (the example shows one), with the badge and colors the TUI draws it in: `color` for dark themes, `light_color` for light ones, each `[r, g, b]`, or `null` for a color the terminal defines. A program that lists sessions itself can match the TUI without copying its palette.
 
-The JSON session objects omit indexed conversation content and internal refresh fields. `name` is the name a user assigned explicitly (a Claude custom title, a Codex thread name, or a Pi session name), or `null` when none was recorded; `title` falls back to generated titles and the opening prompt, so only `name` is safe to treat as identity. `--yolo` changes supported `resume_command` values but never starts a session in JSON mode.
+The JSON session objects omit indexed conversation content and internal refresh fields. `name` is the name a user assigned explicitly (a Claude custom title, a Codex thread name, or a Pi/OMP user-set name), or `null` when none was recorded; `title` falls back to generated titles and the opening prompt, so only `name` is safe to treat as identity. Pi and OMP are distinct agents even when their native session IDs match. `--yolo` changes supported `resume_command` values but never starts a session in JSON mode.
 
 Non-interactive calls refresh the index first. If another `fr` process holds the refresh lock, the call prints a notice on stderr and waits. Pass `--no-refresh` to skip the scan and serve the last indexed state immediately.
 

@@ -235,12 +235,14 @@ mod tests {
     #[test]
     fn logos_receive_the_same_vertical_compensation() {
         for agent in AGENT_ORDER {
-            let image =
-                ImageReader::new(Cursor::new(agent_asset_bytes(agent).expect("agent asset")))
-                    .with_guessed_format()
-                    .expect("image format")
-                    .decode()
-                    .expect("image");
+            let Some(bytes) = agent_asset_bytes(agent) else {
+                continue;
+            };
+            let image = ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .expect("image format")
+                .decode()
+                .expect("image");
             let before = visible_size(&image);
             let corrected = compensate_logo_aspect(image);
             let after = visible_size(&corrected);

@@ -10,7 +10,7 @@ use once_cell::sync::Lazy;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INDEX_SCHEMA_VERSION: u32 = 25;
 
-pub const AGENT_ORDER: [&str; 12] = [
+pub const AGENT_ORDER: [&str; 13] = [
     "antigravity",
     "claude",
     "codex",
@@ -19,6 +19,7 @@ pub const AGENT_ORDER: [&str; 12] = [
     "cursor",
     "grok",
     "kimi",
+    "omp",
     "opencode",
     "pi",
     "vibe",
@@ -87,6 +88,15 @@ pub static AGENTS: Lazy<HashMap<&'static str, AgentConfig>> = Lazy::new(|| {
                 badge: "kimi",
                 color: ratatui::style::Color::Rgb(56, 189, 248),
                 light_color: ratatui::style::Color::Rgb(0, 105, 165),
+            },
+        ),
+        (
+            "omp",
+            AgentConfig {
+                name: "omp",
+                badge: "omp",
+                color: ratatui::style::Color::Rgb(196, 118, 255),
+                light_color: ratatui::style::Color::Rgb(130, 55, 185),
             },
         ),
         (
@@ -236,6 +246,12 @@ pub fn pi_sessions_dir() -> PathBuf {
 
 fn pi_agent_dir() -> PathBuf {
     env_path("PI_CODING_AGENT_DIR").unwrap_or_else(|| home_dir().join(".pi").join("agent"))
+}
+
+pub fn omp_sessions_dir() -> PathBuf {
+    env_path("OMP_AGENT_DIR")
+        .unwrap_or_else(|| home_dir().join(".omp").join("agent"))
+        .join("sessions")
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
