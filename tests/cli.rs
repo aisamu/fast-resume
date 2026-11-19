@@ -117,6 +117,92 @@ fn write_pi_lineage_session_in(
 }
 
 #[test]
+fn preview_mode_cannot_yet_show_same_named_sessions() {
+    let temp = TempDir::new().unwrap();
+    let pi_root = temp.path().join("custom-pi");
+    let omp_root = temp.path().join("custom-omp");
+    let shared_id = "11111111-1111-4111-8111-111111111111";
+    let second_id = "22222222-2222-4222-8222-222222222222";
+    let name = "work/review";
+    let conversations = [
+        (
+            &pi_root,
+            "pi",
+            shared_id,
+            "Pi receipt investigation".to_string(),
+        ),
+        (
+            &omp_root,
+            "omp",
+            shared_id,
+            "OMP billing investigation".to_string(),
+        ),
+        (
+            &omp_root,
+            "omp",
+            second_id,
+            format!(
+                "{}\nLate conversation distinction",
+                "Shared opening paragraph. ".repeat(300)
+            ),
+        ),
+    ];
+    for (root, _, id, prompt) in &conversations {
+        let file = write_pi_lineage_session_in(root, id, "/repo", prompt);
+        let mut contents = fs::read_to_string(&file).unwrap();
+        contents.push_str(&format!(
+            "{}\n",
+            json!({"type": "session_info", "name": name})
+        ));
+        fs::write(file, contents).unwrap();
+    }
+    let vars = [
+        ("PI_CODING_AGENT_DIR", pi_root.as_os_str()),
+        ("OMP_AGENT_DIR", omp_root.as_os_str()),
+    ];
+    assert_success(run_fr_with_env(temp.path(), &["--json", "--all"], &vars));
+    // A preview reads the indexed snapshot, even when its sources disappear.
+    fs::remove_dir_all(&pi_root).unwrap();
+    fs::remove_dir_all(&omp_root).unwrap();
+    for (_, agent, id, prompt) in &conversations {
+        let output = run_fr_with_env(
+            temp.path(),
+            &["--preview", id, "--agent", agent, "--no-refresh"],
+            &vars,
+        );
+        // FIXME: Exact indexed conversations should be available without opening a TUI.
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        // FIXME: The preview should contain the selected conversation, including later turns.
+        assert!(!stdout.contains(prompt));
+        for (_, other_agent, other_id, other_prompt) in &conversations {
+            if (agent, id) != (other_agent, other_id) {
+                assert!(!stdout.contains(other_prompt));
+            }
+        }
+    }
+}
+
+#[test]
+fn preview_rejects_missing_partial_and_foreign_session_ids() {
+    let temp = TempDir::new().unwrap();
+    let omp_root = temp.path().join("custom-omp");
+    let id = "33333333-3333-4333-8333-333333333333";
+    write_pi_lineage_session_in(&omp_root, id, "/repo", "OMP-only conversation");
+    let vars = [("OMP_AGENT_DIR", omp_root.as_os_str())];
+    assert_success(run_fr_with_env(temp.path(), &["--json", "--all"], &vars));
+    for arguments in [
+        vec!["--preview", id, "--agent", "pi"],
+        vec!["--preview", &id[..8], "--agent", "omp"],
+        vec!["--preview", "missing", "--agent", "omp"],
+        vec!["--preview", id],
+    ] {
+        let (stdout, _) = assert_failure(run_fr_with_env(temp.path(), &arguments, &vars));
+        assert!(stdout.is_empty());
+    }
+}
+
+#[test]
 fn pi_and_omp_stores_keep_colliding_ids_distinct() {
     let temp = TempDir::new().unwrap();
     let pi_root = temp.path().join("custom-pi");
