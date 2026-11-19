@@ -138,6 +138,24 @@ Non-interactive calls refresh the index first. If another `fr` process holds the
 
 Run `fr --agent-context` to print the bundled Agent Skill for coding-agent use.
 
+### Previewing one conversation
+
+Print an exact indexed conversation without opening the TUI or resuming an agent:
+
+```bash
+fr --preview 11111111-1111-4111-8111-111111111111 --agent omp
+```
+
+The agent and full session ID select the conversation; names and partial IDs are not selectors.
+The output includes identity, directory, activity time, and the indexed user/assistant text.
+It is not truncated to the TUI's opening snippet, so a terminal preview pane can scroll through later differences.
+System payloads and large tool results stay excluded, as in the index.
+
+Preview reads only the existing index and never refreshes source stores.
+Run `fr --json --all` first when a picker needs a current snapshot.
+`--no-refresh` is accepted explicitly, but is already how preview behaves.
+Missing IDs fail without substituting another conversation.
+
 ### Picking a session for another program
 
 `fr --pick <FILE>` opens the TUI, but choosing a session writes it to `FILE` instead of resuming it, so a launcher can resume the session its own way:
@@ -162,6 +180,7 @@ Options:
       --list              List sessions to stdout instead of opening the TUI
                           [alias: --no-tui]
       --json              Output a stable JSON session list
+      --preview <ID>      Print one exact indexed conversation (requires --agent)
       --limit <N>         Maximum sessions to return (default: 50)
       --offset <N>        Skip matching sessions
       --all               Return all matches from the requested offset

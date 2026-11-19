@@ -117,7 +117,7 @@ fn write_pi_lineage_session_in(
 }
 
 #[test]
-fn preview_mode_cannot_yet_show_same_named_sessions() {
+fn preview_returns_only_the_exact_cached_agent_and_session() {
     let temp = TempDir::new().unwrap();
     let pi_root = temp.path().join("custom-pi");
     let omp_root = temp.path().join("custom-omp");
@@ -151,7 +151,7 @@ fn preview_mode_cannot_yet_show_same_named_sessions() {
         let file = write_pi_lineage_session_in(root, id, "/repo", prompt);
         let mut contents = fs::read_to_string(&file).unwrap();
         contents.push_str(&format!(
-            "{}\n",
+            "\n{}\n",
             json!({"type": "session_info", "name": name})
         ));
         fs::write(file, contents).unwrap();
@@ -170,11 +170,13 @@ fn preview_mode_cannot_yet_show_same_named_sessions() {
             &["--preview", id, "--agent", agent, "--no-refresh"],
             &vars,
         );
-        // FIXME: Exact indexed conversations should be available without opening a TUI.
-        assert!(!output.status.success());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let stdout = String::from_utf8(output.stdout).unwrap();
-        // FIXME: The preview should contain the selected conversation, including later turns.
-        assert!(!stdout.contains(prompt));
+        assert!(stdout.contains(prompt));
         for (_, other_agent, other_id, other_prompt) in &conversations {
             if (agent, id) != (other_agent, other_id) {
                 assert!(!stdout.contains(other_prompt));

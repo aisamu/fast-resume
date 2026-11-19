@@ -169,6 +169,27 @@ pub fn print_sessions_json(
     Ok(())
 }
 
+pub fn print_session_preview(session: &Session) -> Result<()> {
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    writeln!(writer, "{}  {}", session.agent, session.id)?;
+    if !session.name.is_empty() {
+        writeln!(writer, "{}", session.name)?;
+    }
+    if session.title != session.name {
+        writeln!(writer, "{}", session.title)?;
+    }
+    writeln!(writer, "{}", session.directory)?;
+    writeln!(
+        writer,
+        "{}\n",
+        session.timestamp.format("%Y-%m-%d %H:%M:%S %:z")
+    )?;
+    writer.write_all(session.content.as_bytes())?;
+    writeln!(writer)?;
+    Ok(())
+}
+
 pub fn print_sessions_table(sessions: &[Session], total: usize, offset: usize) {
     if sessions.is_empty() {
         println!("No sessions found.");

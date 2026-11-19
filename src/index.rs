@@ -270,6 +270,20 @@ impl SessionIndex {
         Ok(known)
     }
 
+    /// Fetch one exact agent/session identity without searching or decoding other conversations.
+    pub fn get_session(&self, agent: &str, id: &str) -> Result<Option<Session>> {
+        let searcher = self.searcher()?;
+        let term =
+            Term::from_field_text(self.fields.session_key, &document::session_key(agent, id));
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        let hits = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
+        let Some((_, address)) = hits.into_iter().next() else {
+            return Ok(None);
+        };
+        let doc = searcher.doc::<TantivyDocument>(address)?;
+        Ok(document::doc_to_session(self.fields, &doc))
+    }
+
     pub fn all_sessions(&self) -> Result<Vec<Session>> {
         let searcher = self.searcher()?;
         let mut sessions = Vec::new();

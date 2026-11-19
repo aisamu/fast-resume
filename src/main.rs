@@ -12,7 +12,8 @@ use fast_resume::config::{VERSION, index_dir, is_agent};
 use fast_resume::index::SessionIndex;
 use fast_resume::model::YoloPolicy;
 use fast_resume::output::{
-    DEFAULT_LIST_LIMIT, print_sessions_json, print_sessions_table, write_pick_json,
+    DEFAULT_LIST_LIMIT, print_session_preview, print_sessions_json, print_sessions_table,
+    write_pick_json,
 };
 use fast_resume::search::SearchEngine;
 use fast_resume::stats::print_stats;
@@ -54,6 +55,18 @@ struct Args {
     /// Output a stable JSON session list instead of opening the TUI.
     #[arg(long, conflicts_with = "stats")]
     json: bool,
+
+    /// Print one exact indexed conversation without refreshing source stores.
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "agent",
+        conflicts_with_all = [
+            "query", "directory", "json", "list_only", "stats", "rebuild", "pick",
+            "agent_context", "limit", "offset", "all"
+        ]
+    )]
+    preview: Option<String>,
 
     /// Maximum sessions to return in list or JSON output.
     #[arg(long, value_parser = parse_positive_usize, conflicts_with = "all")]
@@ -134,6 +147,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
     validate_pagination_args(&args)?;
+    if let Some(id) = args.preview.as_deref() {
+        let agent = args
+            .agent
+            .as_deref()
+            .context("--preview requires --agent")?;
+        let index = SessionIndex::open_default()?;
+        let session = index
+            .get_session(agent, id)?
+            .with_context(|| format!("no indexed {agent} session with ID {id:?}"))?;
+        return print_session_preview(&session);
+    }
     let query = args.query.clone().unwrap_or_default();
 
     if args.rebuild {
@@ -285,8 +309,8 @@ fn validate_pagination_args(args: &Args) -> Result<()> {
     {
         bail!("--limit, --offset, and --all require --json, --list, or --no-tui");
     }
-    if args.no_refresh && !(args.json || args.list_only || args.stats) {
-        bail!("--no-refresh requires --json, --list, --no-tui, or --stats");
+    if args.no_refresh && !(args.json || args.list_only || args.stats || args.preview.is_some()) {
+        bail!("--no-refresh requires --json, --list, --no-tui, --stats, or --preview");
     }
     Ok(())
 }

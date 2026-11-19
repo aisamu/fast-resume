@@ -15,7 +15,7 @@ Coding agents can resume previous sessions, but searching those sessions is ofte
 - Search titles, directories, user messages, and assistant responses across every supported agent.
 - Find imperfect matches with typo-tolerant Tantivy search and exact-match ranking.
 - Filter by agent, directory, and date from the command line or directly in the search box.
-- Preview conversations, copy resume commands, or hand off directly to the original agent.
+- Preview conversations in the TUI or print an exact agent/session pair for a terminal picker, without resuming it.
 - Start immediately from the existing index while changed sessions refresh in the background.
 - Use agent artwork, mouse controls, responsive filters, and compact layouts in the Ratatui TUI.
 
