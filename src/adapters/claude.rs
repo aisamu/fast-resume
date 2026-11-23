@@ -60,6 +60,7 @@ impl ClaudeAdapter {
         let mut directory = String::new();
         let mut first_user_message = String::new();
         let mut custom_title = String::new();
+        let mut agent_name = String::new();
         let mut ai_title = String::new();
         let mut messages = Vec::new();
         let mut turns = 0usize;
@@ -139,6 +140,14 @@ impl ClaudeAdapter {
                 if !title.trim().is_empty() {
                     custom_title = title;
                 }
+            } else if msg_type == "agent-name" {
+                if let Some(name) = data
+                    .get("agentName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                {
+                    name.clone_into(&mut agent_name);
+                }
             } else if msg_type == "ai-title" {
                 let title = string_at(&data, &["aiTitle"]);
                 if !title.trim().is_empty() {
@@ -151,10 +160,8 @@ impl ClaudeAdapter {
             return None;
         }
 
-        // Claude's sidecar stores the current `/rename` value separately
-        // from transcripts and the session index, both of which can lag.
-        // Only those explicit renames name the session; generated summaries
-        // and AI titles are display text.
+        // Prefer explicit renames, then the native name Claude records for forks.
+        // Generated summaries and AI titles are display text only.
         let index_title = claude_index_title(path);
         let name = sidecar_title
             .or_else(|| (!custom_title.is_empty()).then(|| custom_title.trim().to_string()))
@@ -164,6 +171,7 @@ impl ClaudeAdapter {
                     .filter(|indexed| indexed.custom)
                     .map(|indexed| indexed.title.clone())
             })
+            .or_else(|| (!agent_name.is_empty()).then_some(agent_name))
             .unwrap_or_default();
         let title_source = if name.is_empty() {
             index_title
@@ -527,6 +535,7 @@ mod tests {
                 json!({"type": "custom-title", "customTitle": "First custom title"}).to_string(),
                 json!({"type": "custom-title", "customTitle": ""}).to_string(),
                 json!({"type": "custom-title", "customTitle": "Renamed Claude thread"}).to_string(),
+                json!({"type": "agent-name", "agentName": "Native fork name"}).to_string(),
             ]
             .join("\n"),
         )

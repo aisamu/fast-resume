@@ -444,6 +444,35 @@ fn json_uses_claude_custom_title() {
 }
 
 #[test]
+fn json_preserves_claude_fork_name_and_selector() {
+    let temp = TempDir::new().unwrap();
+    let file = write_claude_session(temp.path(), "child", "/repo/claude", "Continue this work");
+    let mut transcript = fs::read_to_string(&file).unwrap();
+    let name = "task/subtask ⑂ check  the fallback?";
+    for event in [
+        json!({"type": "agent-name", "agentName": "task/subtask ⑂ old name", "sessionId": "child"}),
+        json!({"type": "agent-name", "agentName": name, "sessionId": "child"}),
+        json!({"type": "ai-title", "aiTitle": "Generated summary", "sessionId": "child"}),
+    ] {
+        transcript.push('\n');
+        transcript.push_str(&event.to_string());
+    }
+    fs::write(file, transcript).unwrap();
+
+    let (stdout, _) = assert_success(run_fr(
+        temp.path(),
+        &["--json", "--agent", "claude", "--all"],
+    ));
+    let output: Value = serde_json::from_str(&stdout).unwrap();
+    let fork = &output["sessions"][0];
+    assert_eq!(fork["name"], name);
+    assert_eq!(
+        fork["resume_command"],
+        json!(["claude", "--resume", "child"])
+    );
+}
+
+#[test]
 fn json_reports_session_names_separately_from_titles() {
     let temp = TempDir::new().unwrap();
     let named = write_claude_session(
