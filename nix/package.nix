@@ -1,6 +1,9 @@
 {
   lib,
   rustPlatform,
+  pkg-config,
+  zstd,
+  sqlite,
   versionCheckHook,
 }:
 let
@@ -22,6 +25,16 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
+
+  # nixpkgs' cargo setup hook exports ZSTD_SYS_USE_PKG_CONFIG=1 and
+  # LIBSQLITE3_SYS_USE_PKG_CONFIG=1, so zstd-sys (through tantivy) and
+  # libsqlite3-sys (through rusqlite, `bundled` notwithstanding) link the
+  # libraries pkg-config finds instead of compiling their bundled copies.
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [
+    sqlite
+    zstd
+  ];
 
   postInstall = ''
     ln -s fr "$out/bin/fast-resume"
