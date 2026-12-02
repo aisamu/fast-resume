@@ -118,6 +118,9 @@ fn load_opencode_db(agent: &'static str, db_path: &Path) -> Vec<Session> {
     let Ok(conn) = Connection::open(db_path) else {
         return Vec::new();
     };
+    if opencode_v2(&conn) {
+        return load_opencode_v2(agent, db_path, &conn);
+    }
 
     let mut sessions_meta = Vec::new();
     let mut stmt = match conn.prepare(
@@ -231,6 +234,9 @@ fn load_opencode_db_incremental(
     let Ok(conn) = Connection::open(db_path) else {
         return failed_incremental_scan(agent);
     };
+    if opencode_v2(&conn) {
+        return load_opencode_v2_incremental(agent, db_path, &conn, known);
+    }
 
     let mut stmt = match conn
         .prepare("SELECT id, title, directory, time_created, time_updated FROM session")
@@ -383,6 +389,251 @@ fn load_opencode_db_incremental(
         new_or_modified,
         deleted_ids,
     }
+}
+
+/// OpenCode 2 keeps its sessions in `session_v2`, their messages in `session_message` and the text
+/// of an assistant's reply in `session_part`. A store migrated from 1.x holds the old sessions
+/// there too, copied, beside the 1.x tables it leaves.
+fn opencode_v2(conn: &Connection) -> bool {
+    table_columns(conn, "session_v2").contains("id")
+}
+
+type OpenCodeSessionRow = (String, String, String, i64, i64);
+/// A message's role, `user` or `assistant`, and the text it carries.
+type OpenCodeV2Message = (String, String);
+
+fn opencode_v2_session_rows(conn: &Connection) -> Option<Vec<OpenCodeSessionRow>> {
+    let mut stmt = conn
+        .prepare("SELECT id, title, directory, time_created, time_updated FROM session_v2")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(4)?.unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+    let collected = rows.collect::<Result<Vec<_>, _>>();
+    collected.ok()
+}
+
+/// The given sessions as `(clause, ids)` scopes for a query on `column`: the ids in chunks that stay
+/// under SQLite's variable limit, or the one unscoped pass when no ids are given.
+fn opencode_v2_scopes<'a>(
+    session_ids: Option<&'a [String]>,
+    column: &str,
+) -> Vec<(String, &'a [String])> {
+    match session_ids {
+        Some(ids) => ids
+            .chunks(900)
+            .map(|chunk| {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                (format!("AND {column} IN ({placeholders})"), chunk)
+            })
+            .collect(),
+        None => vec![(String::new(), &[][..])],
+    }
+}
+
+/// The text parts that `session_part` holds, in order, by message id. OpenCode 2.4 keeps an
+/// assistant's reply there. A store without the table holds none. `None` when a query fails.
+fn opencode_v2_text_parts(
+    conn: &Connection,
+    session_ids: Option<&[String]>,
+) -> Option<HashMap<String, Vec<String>>> {
+    let columns = table_columns(conn, "session_part");
+    if !["message_id", "session_id", "ordinal", "type", "data"]
+        .iter()
+        .all(|column| columns.contains(*column))
+    {
+        return Some(HashMap::new());
+    }
+    let mut parts: HashMap<String, Vec<String>> = HashMap::new();
+    for (scope, chunk) in opencode_v2_scopes(session_ids, "session_id") {
+        let query = format!(
+            "SELECT message_id, json_extract(data, '$.text') FROM session_part \
+             WHERE type = 'text' {scope} ORDER BY message_id, ordinal"
+        );
+        let mut stmt = conn.prepare(&query).ok()?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            })
+            .ok()?;
+        for row in rows {
+            let (message_id, text) = row.ok()?;
+            if !text.is_empty() {
+                parts.entry(message_id).or_default().push(text);
+            }
+        }
+    }
+    Some(parts)
+}
+
+/// The user and assistant messages of the given sessions, oldest first. A user's text is in its
+/// message. An assistant's is its text parts in `session_part`, or else the text parts of the
+/// message's own `content`, joined by a blank line. `None` when a query fails.
+fn opencode_v2_messages(
+    conn: &Connection,
+    session_ids: Option<&[String]>,
+) -> Option<HashMap<String, Vec<OpenCodeV2Message>>> {
+    const TEXT: &str = "CASE m.type WHEN 'user' THEN json_extract(m.data, '$.text') ELSE \
+        (SELECT group_concat(json_extract(c.value, '$.text'), char(10) || char(10)) \
+           FROM json_each(m.data, '$.content') AS c \
+          WHERE json_extract(c.value, '$.type') = 'text') END";
+    let parts = opencode_v2_text_parts(conn, session_ids)?;
+    let mut messages: HashMap<String, Vec<OpenCodeV2Message>> = HashMap::new();
+    for (scope, chunk) in opencode_v2_scopes(session_ids, "m.session_id") {
+        let query = format!(
+            "SELECT m.session_id, m.id, m.type, {TEXT} FROM session_message m \
+             WHERE m.type IN ('user', 'assistant') {scope} ORDER BY m.session_id, m.seq"
+        );
+        let mut stmt = conn.prepare(&query).ok()?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                ))
+            })
+            .ok()?;
+        for row in rows {
+            let (session_id, message_id, role, inline) = row.ok()?;
+            let text = match parts.get(&message_id) {
+                Some(texts) if role == "assistant" => texts.join("\n\n"),
+                _ => inline,
+            };
+            messages.entry(session_id).or_default().push((role, text));
+        }
+    }
+    Some(messages)
+}
+
+fn opencode_v2_mtime(
+    db_path: &Path,
+    row: &OpenCodeSessionRow,
+    activity: &HashMap<String, i64>,
+) -> f64 {
+    let (id, _, _, time_created, time_updated) = row;
+    let timestamp_ms = (*time_created)
+        .max(*time_updated)
+        .max(activity.get(id).copied().unwrap_or_default());
+    timestamp_from_ms(Some(timestamp_ms))
+        .map(datetime_to_seconds)
+        .unwrap_or_else(|| file_mtime_seconds(db_path))
+}
+
+fn opencode_v2_session(
+    agent: &'static str,
+    row: OpenCodeSessionRow,
+    mtime: f64,
+    messages: Vec<OpenCodeV2Message>,
+) -> Session {
+    let (id, title, directory, time_created, time_updated) = row;
+    let rendered: Vec<String> = messages
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(role, text)| {
+            let prefix = if role == "user" { "» " } else { "  " };
+            format!("{prefix}{text}")
+        })
+        .collect();
+    let timestamp =
+        timestamp_from_ms(Some(time_created.max(time_updated))).unwrap_or_else(Local::now);
+    let mut session = Session::new(
+        id,
+        agent,
+        if title.is_empty() {
+            "Untitled session".to_string()
+        } else {
+            title
+        },
+        directory,
+        timestamp,
+        rendered.join("\n\n"),
+        messages.len(),
+    );
+    session.mtime = mtime;
+    session
+}
+
+fn load_opencode_v2(agent: &'static str, db_path: &Path, conn: &Connection) -> Vec<Session> {
+    let Some(rows) = opencode_v2_session_rows(conn) else {
+        return Vec::new();
+    };
+    let mut messages = opencode_v2_messages(conn, None).unwrap_or_default();
+    let activity = opencode_v2_activity_mtimes(conn);
+    let mut sessions: Vec<Session> = rows
+        .into_iter()
+        .map(|row| {
+            let mtime = opencode_v2_mtime(db_path, &row, &activity);
+            let own = messages.remove(&row.0).unwrap_or_default();
+            opencode_v2_session(agent, row, mtime, own)
+        })
+        .collect();
+    sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
+    sessions
+}
+
+fn load_opencode_v2_incremental(
+    agent: &'static str,
+    db_path: &Path,
+    conn: &Connection,
+    known: &KnownSessions,
+) -> IncrementalScan {
+    let Some(rows) = opencode_v2_session_rows(conn) else {
+        return failed_incremental_scan(agent);
+    };
+    let activity = opencode_v2_activity_mtimes(conn);
+    let current_ids: HashSet<String> = rows.iter().map(|row| row.0.clone()).collect();
+    let deleted_ids = deleted_ids_for_agent(known, agent, &current_ids);
+    let changed: Vec<(OpenCodeSessionRow, f64)> = rows
+        .into_iter()
+        .map(|row| {
+            let mtime = opencode_v2_mtime(db_path, &row, &activity);
+            (row, mtime)
+        })
+        .filter(|(row, mtime)| session_needs_update(known, agent, &row.0, *mtime))
+        .collect();
+    if changed.is_empty() {
+        return IncrementalScan {
+            agent,
+            new_or_modified: Vec::new(),
+            deleted_ids,
+        };
+    }
+    let ids: Vec<String> = changed.iter().map(|(row, _)| row.0.clone()).collect();
+    let Some(mut messages) = opencode_v2_messages(conn, Some(&ids)) else {
+        return failed_incremental_scan(agent);
+    };
+    let new_or_modified = changed
+        .into_iter()
+        .map(|(row, mtime)| {
+            let own = messages.remove(&row.0).unwrap_or_default();
+            opencode_v2_session(agent, row, mtime, own)
+        })
+        .collect();
+    IncrementalScan {
+        agent,
+        new_or_modified,
+        deleted_ids,
+    }
+}
+
+fn opencode_v2_activity_mtimes(conn: &Connection) -> HashMap<String, i64> {
+    let mut mtimes = HashMap::new();
+    collect_opencode_activity_mtimes(conn, "session_message", &mut mtimes);
+    collect_opencode_activity_mtimes(conn, "session_part", &mut mtimes);
+    mtimes
 }
 
 fn opencode_activity_mtimes_by_session(conn: &Connection) -> HashMap<String, i64> {
@@ -1492,6 +1743,277 @@ mod tests {
             session.mtime,
         );
         let scan = adapter.find_sessions_incremental(&known);
+        assert!(scan.new_or_modified.is_empty());
+        assert!(scan.deleted_ids.is_empty());
+    }
+
+    /// An OpenCode 2 store: sessions in `session_v2`, messages in `session_message`. The user's
+    /// message carries its text, the assistant's a list of content parts of which the text ones count.
+    fn opencode_2_store(temp: &Path) -> OpenCodeAdapter {
+        let data_dir = temp.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                directory TEXT,
+                time_created INTEGER,
+                time_updated INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            INSERT INTO session_v2
+                (id, title, directory, time_created, time_updated)
+                VALUES ('ses_v2', 'work/api', '/work/api', 1720000000000, 1720000000000);
+            INSERT INTO session_message
+                (id, session_id, type, seq, time_created, time_updated, data)
+                VALUES
+                ('m1', 'ses_v2', 'user', 0, 1720000000001, 1720000000001,
+                 '{"text":"Hello OpenCode 2"}'),
+                ('m2', 'ses_v2', 'assistant', 1, 1720000000002, 1720000000009,
+                 '{"content":[{"type":"reasoning","text":"thinking"},{"type":"text","text":"Hi there"},{"type":"text","text":"Second part"}]}'),
+                ('m3', 'ses_v2', 'agent-switched', 2, 1720000000003, 1720000000003, '{}');
+            "#,
+        )
+        .unwrap();
+        OpenCodeAdapter {
+            data_dir,
+            db_path,
+            legacy_dir: temp.join("legacy"),
+        }
+    }
+
+    #[test]
+    fn lists_an_opencode_2_session_with_its_conversation() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_store(temp.path());
+
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.id, "ses_v2");
+        assert_eq!(session.title, "work/api");
+        assert_eq!(session.directory, "/work/api");
+        assert_eq!(
+            session.content,
+            "» Hello OpenCode 2\n\n  Hi there\n\nSecond part"
+        );
+        assert_eq!(session.message_count, 2);
+        assert_eq!(
+            adapter.resume_command(session, false),
+            vec!["opencode", "/work/api", "--session", "ses_v2"]
+        );
+    }
+
+    #[test]
+    fn opencode_2_incremental_parses_only_what_changed() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_store(temp.path());
+        let scan = adapter.find_sessions_incremental(&KnownSessions::new());
+        assert_eq!(scan.new_or_modified.len(), 1);
+        let session = &scan.new_or_modified[0];
+        // The assistant's reply is the latest activity, so it sets the mtime.
+        assert!((session.mtime - 1_720_000_000.009).abs() < 0.001);
+
+        let mut known = KnownSessions::new();
+        known.insert(("opencode".to_string(), session.id.clone()), session.mtime);
+        known.insert(("opencode".to_string(), "gone".to_string()), 1.0);
+        let scan = adapter.find_sessions_incremental(&known);
+        assert!(scan.new_or_modified.is_empty());
+        assert_eq!(scan.deleted_ids, vec!["gone".to_string()]);
+
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('m4', 'ses_v2', 'user', 3, 1720000000100, 1720000000100, '{\"text\":\"And again\"}')",
+            [],
+        )
+        .unwrap();
+        let scan = adapter.find_sessions_incremental(&known);
+        assert_eq!(scan.new_or_modified.len(), 1);
+        assert!(scan.new_or_modified[0].content.ends_with("» And again"));
+        assert_eq!(scan.new_or_modified[0].message_count, 3);
+    }
+
+    #[test]
+    fn a_store_migrated_from_opencode_1_lists_each_session_once() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_store(temp.path());
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        // The 1.x tables OpenCode 2 leaves behind hold the same session the migration copied.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, title TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+            );
+            INSERT INTO session VALUES ('ses_v2', 'old title', '/old', 1, 1);
+            "#,
+        )
+        .unwrap();
+
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "work/api");
+    }
+
+    #[test]
+    fn opencode_2_unreadable_messages_do_not_delete_known_sessions() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_store(temp.path());
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        conn.execute_batch("DROP TABLE session_message;").unwrap();
+        drop(conn);
+        let mut known = KnownSessions::new();
+        known.insert(("opencode".to_string(), "ses_v2".to_string()), 1.0);
+        known.insert(("opencode".to_string(), "gone".to_string()), 1.0);
+
+        let scan = adapter.find_sessions_incremental(&known);
+
+        assert!(scan.new_or_modified.is_empty());
+        assert!(scan.deleted_ids.is_empty());
+    }
+
+    #[test]
+    fn opencode_2_malformed_session_row_does_not_delete_known_sessions() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_store(temp.path());
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        // SQLite lets a TEXT primary key hold NULL, which no session id can be.
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_created, time_updated)
+             VALUES (NULL, 'broken', '/work/broken', 1720000000000, 1720000000000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let mut known = KnownSessions::new();
+        known.insert(("opencode".to_string(), "ses_v2".to_string()), 1.0);
+        known.insert(("opencode".to_string(), "gone".to_string()), 1.0);
+
+        let scan = adapter.find_sessions_incremental(&known);
+
+        assert!(scan.new_or_modified.is_empty());
+        assert!(scan.deleted_ids.is_empty());
+    }
+
+    /// An OpenCode 2.4 store as the agent leaves it: the assistant message keeps no content of its
+    /// own, and the reply's parts, reasoning among them, sit in `session_part`.
+    fn opencode_2_parts_store(temp: &Path) -> OpenCodeAdapter {
+        let adapter = opencode_2_store(temp);
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );
+            UPDATE session_message SET data = '{"content":[]}' WHERE id = 'm2';
+            INSERT INTO session_part
+                (message_id, session_id, ordinal, type, time_created, time_updated, data)
+                VALUES
+                ('m2', 'ses_v2', 0, 'reasoning', 1720000000002, 1720000000002,
+                 '{"type":"reasoning","text":"thinking"}'),
+                ('m2', 'ses_v2', 1, 'text', 1720000000003, 1720000000004,
+                 '{"type":"text","text":"Hi there"}'),
+                ('m2', 'ses_v2', 2, 'text', 1720000000005, 1720000000008,
+                 '{"type":"text","text":"Second part"}');
+            "#,
+        )
+        .unwrap();
+        adapter
+    }
+
+    #[test]
+    fn opencode_2_assistant_text_comes_from_session_part() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_parts_store(temp.path());
+
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].content,
+            "» Hello OpenCode 2\n\n  Hi there\n\nSecond part"
+        );
+        assert_eq!(sessions[0].message_count, 2);
+    }
+
+    #[test]
+    fn opencode_2_incremental_follows_a_reply_written_into_session_part() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_parts_store(temp.path());
+        let scan = adapter.find_sessions_incremental(&KnownSessions::new());
+        let mut known = KnownSessions::new();
+        known.insert(
+            ("opencode".to_string(), "ses_v2".to_string()),
+            scan.new_or_modified[0].mtime,
+        );
+        assert!(
+            adapter
+                .find_sessions_incremental(&known)
+                .new_or_modified
+                .is_empty()
+        );
+
+        // Only the part is newer: the message row keeps the timestamps it had.
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO session_part
+                (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES ('m2', 'ses_v2', 3, 'text', 1720000000100, 1720000000100,
+                     '{\"type\":\"text\",\"text\":\"Late part\"}')",
+            [],
+        )
+        .unwrap();
+        let scan = adapter.find_sessions_incremental(&known);
+
+        assert_eq!(scan.new_or_modified.len(), 1);
+        assert!(
+            scan.new_or_modified[0]
+                .content
+                .ends_with("Second part\n\nLate part")
+        );
+    }
+
+    #[test]
+    fn opencode_2_malformed_part_does_not_delete_known_sessions() {
+        let temp = tempdir().unwrap();
+        let adapter = opencode_2_parts_store(temp.path());
+        let conn = Connection::open(&adapter.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO session_part
+                (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES ('m2', 'ses_v2', 3, 'text', 1720000000009, 1720000000009, '{')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let mut known = KnownSessions::new();
+        known.insert(("opencode".to_string(), "ses_v2".to_string()), 1.0);
+        known.insert(("opencode".to_string(), "gone".to_string()), 1.0);
+
+        let scan = adapter.find_sessions_incremental(&known);
+
         assert!(scan.new_or_modified.is_empty());
         assert!(scan.deleted_ids.is_empty());
     }

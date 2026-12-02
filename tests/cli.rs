@@ -1087,3 +1087,227 @@ fn yolo_and_no_yolo_cannot_be_combined() {
     assert!(stdout.is_empty());
     assert!(stderr.contains("cannot be used with"), "{stderr}");
 }
+
+/// The SQLite store of an OpenCode install, where the adapter looks for it under `home`.
+fn open_opencode_store(home: &Path) -> rusqlite::Connection {
+    let data_dir = home.join(".local/share/opencode");
+    fs::create_dir_all(&data_dir).unwrap();
+    rusqlite::Connection::open(data_dir.join("opencode.db")).unwrap()
+}
+
+/// A session as OpenCode 1.x stores it, across `session`, `message` and `part`.
+fn write_opencode_1_session(store: &rusqlite::Connection, id: &str, directory: &str, prompt: &str) {
+    store
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS session (
+                id TEXT PRIMARY KEY, title TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS message (
+                id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT
+            );
+            CREATE TABLE IF NOT EXISTS part (
+                id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+                time_created INTEGER, data TEXT
+            );",
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO session VALUES (?1, 'OpenCode 1 thread', ?2, 1720000000000, 1720000000000)",
+            (id, directory),
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO message VALUES (?1, ?2, 1720000000001, ?3)",
+            (format!("msg-{id}"), id, json!({"role": "user"}).to_string()),
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO part VALUES (?1, ?2, ?3, 1720000000002, ?4)",
+            (
+                format!("part-{id}"),
+                format!("msg-{id}"),
+                id,
+                json!({"type": "text", "text": prompt}).to_string(),
+            ),
+        )
+        .unwrap();
+}
+
+/// A session as OpenCode 2.4 stores it: a row in `session_v2`, its messages in `session_message`,
+/// and the assistant's reply as a text part in `session_part`, where the message keeps no content.
+fn write_opencode_2_session(
+    store: &rusqlite::Connection,
+    id: &str,
+    directory: &str,
+    prompt: &str,
+    reply: &str,
+) {
+    store
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_v2 (
+                id TEXT PRIMARY KEY, title TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS session_message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS session_part (
+                message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );",
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO session_v2 VALUES (?1, 'OpenCode 2 thread', ?2, 1720000000000, 1720000000000)",
+            (id, directory),
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO session_message VALUES (?1, ?2, 'user', 0, 1720000000001, 1720000000001, ?3)",
+            (
+                format!("msg-{id}-user"),
+                id,
+                json!({"text": prompt}).to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO session_message VALUES (?1, ?2, 'assistant', 1, 1720000000002, 1720000000002, ?3)",
+            (
+                format!("msg-{id}-assistant"),
+                id,
+                json!({"agent": "build", "content": []}).to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO session_part
+                (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES (?1, ?2, 0, 'text', 1720000000003, 1720000000003, ?3)",
+            (
+                format!("msg-{id}-assistant"),
+                id,
+                json!({"type": "text", "text": reply}).to_string(),
+            ),
+        )
+        .unwrap();
+}
+
+#[test]
+fn lists_a_session_from_an_opencode_2_store() {
+    let temp = TempDir::new().unwrap();
+    let store = open_opencode_store(temp.path());
+    write_opencode_2_session(
+        &store,
+        "ses_two",
+        "/work/two",
+        "quartzfinch prompt",
+        "tansyreply answer",
+    );
+    drop(store);
+
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "--all"]));
+
+    let output: Value = serde_json::from_str(&stdout).unwrap();
+    let sessions = output["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["agent"], "opencode");
+    assert_eq!(sessions[0]["id"], "ses_two");
+    assert_eq!(sessions[0]["title"], "OpenCode 2 thread");
+    assert_eq!(sessions[0]["directory"], "/work/two");
+    assert_eq!(sessions[0]["message_count"], 2);
+    assert_eq!(
+        sessions[0]["resume_command"],
+        json!(["opencode", "/work/two", "--session", "ses_two"])
+    );
+    // The prompt comes from session_message and the reply from session_part, so a search for the
+    // words of either finds the session.
+    for word in ["quartzfinch", "tansyreply"] {
+        let (found, _) = assert_success(run_fr(temp.path(), &["--json", "--all", word]));
+        assert_eq!(json_session_ids(&found), vec!["ses_two"], "{word}");
+    }
+}
+
+#[test]
+fn lists_each_session_of_a_store_migrated_from_opencode_1_once() {
+    let temp = TempDir::new().unwrap();
+    // OpenCode 2 copies the 1.x sessions into its own tables and leaves the 1.x tables beside
+    // them. The two copies carry different titles here, so the listing shows which one it read.
+    let store = open_opencode_store(temp.path());
+    write_opencode_1_session(&store, "ses_old", "/work/old", "marmotlantern prompt");
+    write_opencode_2_session(
+        &store,
+        "ses_old",
+        "/work/old",
+        "marmotlantern prompt",
+        "marmotreply answer",
+    );
+    drop(store);
+
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "--all"]));
+
+    assert_eq!(json_session_ids(&stdout), vec!["ses_old"]);
+    let output: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(output["sessions"][0]["title"], "OpenCode 2 thread");
+    // The reply exists only in the 2.x copy, so finding it shows that copy is the one read.
+    let (found, _) = assert_success(run_fr(temp.path(), &["--json", "--all", "marmotreply"]));
+    assert_eq!(json_session_ids(&found), vec!["ses_old"]);
+
+    // A session that OpenCode 2 makes next joins the listing on the following refresh.
+    let store = open_opencode_store(temp.path());
+    write_opencode_2_session(
+        &store,
+        "ses_new",
+        "/work/new",
+        "heronbasalt prompt",
+        "heronreply answer",
+    );
+    drop(store);
+
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "--all"]));
+
+    let mut ids = json_session_ids(&stdout);
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["ses_new", "ses_old"]);
+    for (word, id) in [("heronbasalt", "ses_new"), ("heronreply", "ses_new")] {
+        let (found, _) = assert_success(run_fr(temp.path(), &["--json", "--all", word]));
+        assert_eq!(json_session_ids(&found), vec![id], "{word}");
+    }
+}
+
+#[test]
+fn lists_a_session_from_an_opencode_1_store() {
+    let temp = TempDir::new().unwrap();
+    let store = open_opencode_store(temp.path());
+    write_opencode_1_session(&store, "ses_one", "/work/one", "otterpebble prompt");
+    drop(store);
+
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "--all"]));
+
+    let output: Value = serde_json::from_str(&stdout).unwrap();
+    let sessions = output["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["agent"], "opencode");
+    assert_eq!(sessions[0]["id"], "ses_one");
+    assert_eq!(sessions[0]["title"], "OpenCode 1 thread");
+    assert_eq!(sessions[0]["directory"], "/work/one");
+    assert_eq!(sessions[0]["message_count"], 1);
+    assert_eq!(
+        sessions[0]["resume_command"],
+        json!(["opencode", "/work/one", "--session", "ses_one"])
+    );
+    let (found, _) = assert_success(run_fr(temp.path(), &["--json", "--all", "otterpebble"]));
+    assert_eq!(json_session_ids(&found), vec!["ses_one"]);
+}

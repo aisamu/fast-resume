@@ -28,7 +28,7 @@ Each adapter maps an agent-specific format into the shared `Session` model.
 | Grok Build | `$GROK_HOME/sessions/<workspace>/<id>/{summary.json,updates.jsonl}` | Reads session metadata, combines streamed ACP message chunks, and applies rewind markers |
 | Kimi Code | `$KIMI_CODE_HOME/session_index.jsonl`, session `state.json`, and `agents/main/wire.jsonl` | Reads working directories, session metadata, user messages, and streamed assistant text |
 | OMP (oh-my-pi) | `$OMP_AGENT_DIR/sessions/<project>/*.jsonl` | Reuses Pi's streaming decoder for native OMP headers, user-sourced titles and title changes; excludes subagent transcripts |
-| OpenCode | SQLite or legacy split JSON | Joins sessions, messages, and text parts |
+| OpenCode | SQLite or legacy split JSON | Joins sessions, messages, and text parts; reads OpenCode 2's `session_v2`, `session_message`, and `session_part` tables instead when the store has them, so a store migrated from 1.x lists each session once |
 | Pi | `~/.pi/agent/sessions/<project>/*.jsonl` | Reads session headers, user and assistant messages, names, visible custom messages, and summaries; skips subagent transcripts kept in a session's own directory |
 | Vibe | `meta.json` and `messages.jsonl` | Reads metadata, role-based content, and auto-approve state |
 
