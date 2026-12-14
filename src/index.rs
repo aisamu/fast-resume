@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use fs4::fs_std::FileExt;
-use tantivy::collector::{Count, TopDocs};
+use tantivy::collector::{Count, DocSetCollector, TopDocs};
 use tantivy::query::{AllQuery, TermQuery};
 use tantivy::schema::{IndexRecordOption, TantivyDocument};
 use tantivy::{DocAddress, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Term};
@@ -411,6 +411,49 @@ impl SessionIndex {
         let (query, _) = self.build_search_query(query, agent_filter, directory_filter)?;
         Ok(searcher.search(&query, &Count)?)
     }
+
+    /// Return `(agent, id)` keys for all documents matching a query using fast
+    /// fields only, without decompressing stored conversation content.
+    pub fn matching_session_keys(
+        &self,
+        query: &str,
+        agent_filter: Option<&str>,
+        directory_filter: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let searcher = self.searcher()?;
+        let (query, _) = self.build_search_query(query, agent_filter, directory_filter)?;
+        let docs = searcher.search(&query, &DocSetCollector)?;
+        let mut by_seg: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for addr in docs {
+            by_seg.entry(addr.segment_ord).or_default().push(addr.doc_id);
+        }
+        let mut keys = Vec::with_capacity(by_seg.values().map(Vec::len).sum());
+        let mut id = String::new();
+        let mut agent = String::new();
+        for (seg_ord, doc_ids) in by_seg {
+            let segment_reader = searcher.segment_reader(seg_ord);
+            let fast_fields = segment_reader.fast_fields();
+            let ids = fast_fields.str("id")?.context("id fast field missing")?;
+            let agents = fast_fields
+                .str("agent")?
+                .context("agent fast field missing")?;
+            for doc in doc_ids {
+                let Some(id_ord) = ids.term_ords(doc).next() else {
+                    continue;
+                };
+                let Some(agent_ord) = agents.term_ords(doc).next() else {
+                    continue;
+                };
+                id.clear();
+                agent.clear();
+                if ids.ord_to_str(id_ord, &mut id)? && agents.ord_to_str(agent_ord, &mut agent)? {
+                    keys.push((agent.clone(), id.clone()));
+                }
+            }
+        }
+        Ok(keys)
+    }
+
 
     pub fn stats(&self) -> Result<IndexStats> {
         self.stats_for(None, None)

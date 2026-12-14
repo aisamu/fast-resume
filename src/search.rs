@@ -1,15 +1,23 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
 use crate::index::SessionIndex;
 use crate::model::Session;
 
+struct CachedCounts {
+    raw_len_key: (usize, usize),
+    total: usize,
+    by_agent: HashMap<String, usize>,
+}
+
 #[derive(Clone)]
 pub struct SearchEngine {
     index: SessionIndex,
     extras: Vec<(String, SessionIndex)>,
+    counts_cache: Arc<Mutex<Option<CachedCounts>>>,
 }
 
 fn prefer_session(candidate: &Session, current: &Session) -> bool {
@@ -22,6 +30,7 @@ impl SearchEngine {
         Ok(Self {
             index: SessionIndex::open_default()?,
             extras: Vec::new(),
+            counts_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -35,7 +44,11 @@ impl SearchEngine {
                     .map(|idx| (origin.clone(), idx))
             })
             .collect();
-        Ok(Self { index, extras })
+        Ok(Self {
+            index,
+            extras,
+            counts_cache: Arc::new(Mutex::new(None)),
+        })
     }
 
     #[allow(dead_code)]
@@ -43,11 +56,16 @@ impl SearchEngine {
         Self {
             index,
             extras: Vec::new(),
+            counts_cache: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn from_index_with_extras(index: SessionIndex, extras: Vec<(String, SessionIndex)>) -> Self {
-        Self { index, extras }
+        Self {
+            index,
+            extras,
+            counts_cache: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -55,7 +73,51 @@ impl SearchEngine {
         for (_, extra) in &mut self.extras {
             let _ = extra.reload();
         }
+        if let Ok(mut guard) = self.counts_cache.lock() {
+            *guard = None;
+        }
         Ok(())
+    }
+
+    /// Compute and cache deduped `(total, by_agent)` counts from columnar fast
+    /// fields (`known_sessions`) so per-frame TUI renders never decompress stored
+    /// conversation content.
+    fn cached_counts(&self) -> (usize, HashMap<String, usize>) {
+        let local_raw = self.index.total_len().unwrap_or(0);
+        let extras_raw: usize = self
+            .extras
+            .iter()
+            .map(|(_, idx)| idx.total_len().unwrap_or(0))
+            .sum();
+        let key = (local_raw, extras_raw);
+        if let Ok(guard) = self.counts_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.raw_len_key == key
+        {
+            return (cached.total, cached.by_agent.clone());
+        }
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        if let Ok(known) = self.index.known_sessions() {
+            seen.extend(known.into_keys());
+        }
+        for (_, idx) in &self.extras {
+            if let Ok(known) = idx.known_sessions() {
+                seen.extend(known.into_keys());
+            }
+        }
+        let total = seen.len();
+        let mut by_agent: HashMap<String, usize> = HashMap::new();
+        for (agent, _) in seen {
+            *by_agent.entry(agent).or_insert(0) += 1;
+        }
+        if let Ok(mut guard) = self.counts_cache.lock() {
+            *guard = Some(CachedCounts {
+                raw_len_key: key,
+                total,
+                by_agent: by_agent.clone(),
+            });
+        }
+        (total, by_agent)
     }
 
     pub fn all_sessions(&self) -> Vec<Session> {
@@ -97,7 +159,7 @@ impl SearchEngine {
         if self.extras.is_empty() {
             return self.index.total_len().unwrap_or(0);
         }
-        self.all_sessions().len()
+        self.cached_counts().0
     }
 
     pub fn count_result(
@@ -111,20 +173,32 @@ impl SearchEngine {
                 .index
                 .search_count(query, agent_filter, directory_filter);
         }
-        Ok(self
-            .merged_search(query, agent_filter, directory_filter)?
-            .len())
+        let mut keys: HashSet<(String, String)> = self
+            .index
+            .matching_session_keys(query, agent_filter, directory_filter)?
+            .into_iter()
+            .collect();
+        for (_, idx) in &self.extras {
+            if let Ok(extra_keys) =
+                idx.matching_session_keys(query, agent_filter, directory_filter)
+            {
+                keys.extend(extra_keys);
+            }
+        }
+        Ok(keys.len())
     }
 
     pub fn count_for_agent(&self, agent: Option<&str>) -> usize {
         if self.extras.is_empty() {
             return self.index.count_for_agent(agent).unwrap_or(0);
         }
-        self.all_sessions()
-            .into_iter()
-            .filter(|s| agent.is_none_or(|a| s.agent == a))
-            .count()
+        let (total, by_agent) = self.cached_counts();
+        match agent {
+            None => total,
+            Some(a) => by_agent.get(a).copied().unwrap_or(0),
+        }
     }
+
 
     pub fn agents_with_sessions(&self) -> Vec<String> {
         if self.extras.is_empty() {
@@ -188,7 +262,12 @@ impl SearchEngine {
                 .search_with_offset(query, agent_filter, directory_filter, offset, limit)
                 .map(|hits| hits.into_iter().map(|hit| hit.session).collect());
         }
-        let merged = self.merged_search(query, agent_filter, directory_filter)?;
+        let per_index_limit = if limit == usize::MAX {
+            None
+        } else {
+            Some(offset.saturating_add(limit).saturating_add(64))
+        };
+        let merged = self.merged_search(query, agent_filter, directory_filter, per_index_limit)?;
         Ok(merged.into_iter().skip(offset).take(limit).collect())
     }
 
@@ -197,9 +276,11 @@ impl SearchEngine {
         query: &str,
         agent_filter: Option<&str>,
         directory_filter: Option<&str>,
+        per_index_limit: Option<usize>,
     ) -> Result<Vec<Session>> {
         let mut by_key: HashMap<(String, String), (f32, Session)> = HashMap::new();
-        let local_limit = self.index.total_len().unwrap_or(0).max(1);
+        let local_total = self.index.total_len().unwrap_or(0).max(1);
+        let local_limit = per_index_limit.map_or(local_total, |n| n.min(local_total));
         for hit in self
             .index
             .search_with_offset(query, agent_filter, directory_filter, 0, local_limit)?
@@ -208,7 +289,8 @@ impl SearchEngine {
             by_key.insert(key, (hit.score, hit.session));
         }
         for (origin, idx) in &self.extras {
-            let cap = idx.total_len().unwrap_or(0).max(1);
+            let extra_total = idx.total_len().unwrap_or(0).max(1);
+            let cap = per_index_limit.map_or(extra_total, |n| n.min(extra_total));
             if let Ok(hits) =
                 idx.search_with_offset(query, agent_filter, directory_filter, 0, cap)
             {
