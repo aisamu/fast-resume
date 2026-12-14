@@ -658,13 +658,18 @@ fn draw_result_row(
         ),
         row_style.fg(agent_color).add_modifier(Modifier::BOLD),
     );
+    let row_title = if session.origin.is_empty() {
+        session.title.clone()
+    } else {
+        format!("[{}] {}", session.origin, session.title)
+    };
     draw_cell(
         frame,
         rows_area,
         columns.title_x,
         row_y - rows_area.y,
         columns.title_w,
-        &truncate(&session.title, columns.title_w as usize),
+        &truncate(&row_title, columns.title_w as usize),
         row_style,
     );
     if columns.dir_w > 0 {
@@ -732,12 +737,18 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &AppState) {
         .get(session.agent.as_str())
         .map(|agent| state.theme.agent_color(agent))
         .unwrap_or(state.theme.foreground);
+    let mut title_spans = vec![Span::styled(&session.agent, Style::new().fg(agent_color).bold())];
+    if !session.origin.is_empty() {
+        title_spans.push(Span::styled(
+            format!("@{}", session.origin),
+            Style::new().fg(state.theme.muted),
+        ));
+    }
+    title_spans.push(Span::raw("  "));
+    title_spans.push(Span::styled(&session.title, Style::new().bold()));
     let header_lines = vec![
-        Line::from(vec![
-            Span::styled(&session.agent, Style::new().fg(agent_color).bold()),
-            Span::raw("  "),
-            Span::styled(&session.title, Style::new().bold()),
-        ]),
+        Line::from(title_spans),
+
         Line::from(vec![
             Span::styled(
                 session.display_directory(),

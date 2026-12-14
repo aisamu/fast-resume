@@ -57,9 +57,11 @@ pub fn run_tui(
     yolo: YoloPolicy,
     image_protocol: Option<ImageProtocol>,
     theme_mode: ThemeMode,
+    extra_indexes: &[(String, std::path::PathBuf)],
 ) -> Result<TuiExit> {
     let theme = theme_mode.resolve();
-    let engine = SearchEngine::open_default()?;
+    let engine = SearchEngine::open_with_extras(extra_indexes)?;
+
     let (scan_tx, scan_rx) = mpsc::channel();
     thread::spawn(move || {
         let start = Instant::now();

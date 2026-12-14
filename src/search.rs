@@ -1,3 +1,6 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+
 use anyhow::Result;
 
 use crate::index::SessionIndex;
@@ -6,30 +9,95 @@ use crate::model::Session;
 #[derive(Clone)]
 pub struct SearchEngine {
     index: SessionIndex,
+    extras: Vec<(String, SessionIndex)>,
+}
+
+fn prefer_session(candidate: &Session, current: &Session) -> bool {
+    (candidate.timestamp, !candidate.origin.is_empty())
+        > (current.timestamp, !current.origin.is_empty())
 }
 
 impl SearchEngine {
     pub fn open_default() -> Result<Self> {
         Ok(Self {
             index: SessionIndex::open_default()?,
+            extras: Vec::new(),
         })
+    }
+
+    pub fn open_with_extras(extra_paths: &[(String, PathBuf)]) -> Result<Self> {
+        let index = SessionIndex::open_default()?;
+        let extras = extra_paths
+            .iter()
+            .filter_map(|(origin, path)| {
+                SessionIndex::open(path.clone())
+                    .ok()
+                    .map(|idx| (origin.clone(), idx))
+            })
+            .collect();
+        Ok(Self { index, extras })
     }
 
     #[allow(dead_code)]
     pub fn from_index(index: SessionIndex) -> Self {
-        Self { index }
+        Self {
+            index,
+            extras: Vec::new(),
+        }
+    }
+
+    pub fn from_index_with_extras(index: SessionIndex, extras: Vec<(String, SessionIndex)>) -> Self {
+        Self { index, extras }
     }
 
     pub fn reload(&mut self) -> Result<()> {
-        self.index.reload()
+        self.index.reload()?;
+        for (_, extra) in &mut self.extras {
+            let _ = extra.reload();
+        }
+        Ok(())
     }
 
     pub fn all_sessions(&self) -> Vec<Session> {
-        self.index.all_sessions().unwrap_or_default()
+        if self.extras.is_empty() {
+            return self.index.all_sessions().unwrap_or_default();
+        }
+        let mut merged: HashMap<(String, String), Session> = HashMap::new();
+        for s in self.index.all_sessions().unwrap_or_default() {
+            let key = (s.agent.clone(), s.id.clone());
+            merged
+                .entry(key)
+                .and_modify(|cur| {
+                    if prefer_session(&s, cur) {
+                        *cur = s.clone();
+                    }
+                })
+                .or_insert(s);
+        }
+        for (origin, idx) in &self.extras {
+            for mut s in idx.all_sessions().unwrap_or_default() {
+                s.origin = origin.clone();
+                let key = (s.agent.clone(), s.id.clone());
+                merged
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if prefer_session(&s, cur) {
+                            *cur = s.clone();
+                        }
+                    })
+                    .or_insert(s);
+            }
+        }
+        let mut sessions: Vec<Session> = merged.into_values().collect();
+        sessions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        sessions
     }
 
     pub fn total_len(&self) -> usize {
-        self.index.total_len().unwrap_or(0)
+        if self.extras.is_empty() {
+            return self.index.total_len().unwrap_or(0);
+        }
+        self.all_sessions().len()
     }
 
     pub fn count_result(
@@ -38,16 +106,40 @@ impl SearchEngine {
         agent_filter: Option<&str>,
         directory_filter: Option<&str>,
     ) -> Result<usize> {
-        self.index
-            .search_count(query, agent_filter, directory_filter)
+        if self.extras.is_empty() {
+            return self
+                .index
+                .search_count(query, agent_filter, directory_filter);
+        }
+        Ok(self
+            .merged_search(query, agent_filter, directory_filter)?
+            .len())
     }
 
     pub fn count_for_agent(&self, agent: Option<&str>) -> usize {
-        self.index.count_for_agent(agent).unwrap_or(0)
+        if self.extras.is_empty() {
+            return self.index.count_for_agent(agent).unwrap_or(0);
+        }
+        self.all_sessions()
+            .into_iter()
+            .filter(|s| agent.is_none_or(|a| s.agent == a))
+            .count()
     }
 
     pub fn agents_with_sessions(&self) -> Vec<String> {
-        self.index.agents_with_sessions().unwrap_or_default()
+        if self.extras.is_empty() {
+            return self.index.agents_with_sessions().unwrap_or_default();
+        }
+        let mut set = BTreeSet::new();
+        for a in self.index.agents_with_sessions().unwrap_or_default() {
+            set.insert(a);
+        }
+        for (_, idx) in &self.extras {
+            for a in idx.agents_with_sessions().unwrap_or_default() {
+                set.insert(a);
+            }
+        }
+        set.into_iter().collect()
     }
 
     pub fn search(
@@ -90,11 +182,64 @@ impl SearchEngine {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Session>> {
-        self.index
-            .search_with_offset(query, agent_filter, directory_filter, offset, limit)
-            .map(|hits| hits.into_iter().map(|hit| hit.session).collect())
+        if self.extras.is_empty() {
+            return self
+                .index
+                .search_with_offset(query, agent_filter, directory_filter, offset, limit)
+                .map(|hits| hits.into_iter().map(|hit| hit.session).collect());
+        }
+        let merged = self.merged_search(query, agent_filter, directory_filter)?;
+        Ok(merged.into_iter().skip(offset).take(limit).collect())
+    }
+
+    fn merged_search(
+        &self,
+        query: &str,
+        agent_filter: Option<&str>,
+        directory_filter: Option<&str>,
+    ) -> Result<Vec<Session>> {
+        let mut by_key: HashMap<(String, String), (f32, Session)> = HashMap::new();
+        let local_limit = self.index.total_len().unwrap_or(0).max(1);
+        for hit in self
+            .index
+            .search_with_offset(query, agent_filter, directory_filter, 0, local_limit)?
+        {
+            let key = (hit.session.agent.clone(), hit.session.id.clone());
+            by_key.insert(key, (hit.score, hit.session));
+        }
+        for (origin, idx) in &self.extras {
+            let cap = idx.total_len().unwrap_or(0).max(1);
+            if let Ok(hits) =
+                idx.search_with_offset(query, agent_filter, directory_filter, 0, cap)
+            {
+                for mut hit in hits {
+                    hit.session.origin = origin.clone();
+                    let key = (hit.session.agent.clone(), hit.session.id.clone());
+                    by_key
+                        .entry(key)
+                        .and_modify(|(cur_score, cur_sess)| {
+                            if prefer_session(&hit.session, cur_sess) {
+                                *cur_score = hit.score.max(*cur_score);
+                                *cur_sess = hit.session.clone();
+                            }
+                        })
+                        .or_insert((hit.score, hit.session));
+                }
+            }
+        }
+        let mut ranked: Vec<(f32, Session)> = by_key.into_values().collect();
+        if query.trim().is_empty() {
+            ranked.sort_by(|a, b| b.1.timestamp.cmp(&a.1.timestamp));
+        } else {
+            ranked.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
+            });
+        }
+        Ok(ranked.into_iter().map(|(_, s)| s).collect())
     }
 }
+
 
 #[cfg(test)]
 mod tests {

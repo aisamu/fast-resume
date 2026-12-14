@@ -138,6 +138,25 @@ struct Args {
     /// Force a terminal image protocol for --images.
     #[arg(long, value_enum, default_value_t = ImageProtocolArg::Auto)]
     image_protocol: ImageProtocolArg,
+
+    /// Additional read-only Tantivy indexes to search alongside the local store,
+    /// formatted as ORIGIN=PATH (repeatable).
+    #[arg(long = "extra-index", value_name = "ORIGIN=PATH")]
+    extra_indexes: Vec<String>,
+}
+
+fn parse_extra_indexes(raw: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    raw.iter()
+        .map(|entry| {
+            let (origin, path) = entry
+                .split_once('=')
+                .with_context(|| format!("--extra-index must be ORIGIN=PATH, got {entry:?}"))?;
+            if origin.is_empty() || path.is_empty() {
+                bail!("--extra-index requires non-empty ORIGIN and PATH, got {entry:?}");
+            }
+            Ok((origin.to_string(), PathBuf::from(path)))
+        })
+        .collect()
 }
 
 fn main() -> Result<()> {
@@ -198,9 +217,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let extra_indexes = parse_extra_indexes(&args.extra_indexes)?;
+
     if args.list_only || args.json {
         let index = refreshed_index(args.no_refresh)?;
-        let engine = SearchEngine::from_index(index);
+        let extras = extra_indexes
+            .iter()
+            .filter_map(|(origin, path)| {
+                SessionIndex::open(path.clone())
+                    .ok()
+                    .map(|idx| (origin.clone(), idx))
+            })
+            .collect();
+        let engine = SearchEngine::from_index_with_extras(index, extras);
         let total = engine
             .count_result(&query, args.agent.as_deref(), args.directory.as_deref())
             .context("search failed")?;
@@ -241,6 +270,7 @@ fn main() -> Result<()> {
         yolo,
         image_protocol,
         args.theme.into(),
+        &extra_indexes,
     )?;
     finish_tui(&mut ProcessExecBackend, exit, args.pick.as_deref())
 }

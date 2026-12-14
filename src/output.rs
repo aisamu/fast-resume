@@ -25,6 +25,7 @@ struct SessionOutput<'a> {
     timestamp: &'a chrono::DateTime<chrono::Local>,
     message_count: usize,
     resume_command: Vec<String>,
+    origin: &'a str,
 }
 
 impl<'a> SessionOutput<'a> {
@@ -48,8 +49,10 @@ impl<'a> SessionOutput<'a> {
             timestamp: &session.timestamp,
             message_count: session.message_count,
             resume_command,
+            origin: &session.origin,
         }
     }
+
 }
 
 #[derive(Debug, Serialize)]

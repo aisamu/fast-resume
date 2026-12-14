@@ -22,6 +22,9 @@ pub struct Session {
     pub message_count: usize,
     pub mtime: f64,
     pub yolo: bool,
+    /// Host archive this session was read from, or empty for this machine's own store.
+    #[serde(default)]
+    pub origin: String,
 }
 
 impl Session {
@@ -45,7 +48,9 @@ impl Session {
             message_count,
             mtime: 0.0,
             yolo: false,
+            origin: String::new(),
         }
+
     }
 
     pub fn display_directory(&self) -> String {
