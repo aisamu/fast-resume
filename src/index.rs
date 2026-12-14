@@ -301,6 +301,19 @@ impl SessionIndex {
         Ok(searcher.num_docs() as usize)
     }
 
+    /// Exact generation token for the live document set: every commit creates a
+    /// fresh `SegmentId`, and every deletion changes that segment's `num_docs`.
+    pub fn generation_key(&self) -> Result<Vec<(tantivy::index::SegmentId, u32)>> {
+
+        let searcher = self.searcher()?;
+        Ok(searcher
+            .segment_readers()
+            .iter()
+            .map(|r| (r.segment_id(), r.num_docs()))
+            .collect())
+    }
+
+
     pub fn count_for_agent(&self, agent: Option<&str>) -> Result<usize> {
         let searcher = self.searcher()?;
         let count = match agent {

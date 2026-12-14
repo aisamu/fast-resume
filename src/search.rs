@@ -7,8 +7,10 @@ use anyhow::Result;
 use crate::index::SessionIndex;
 use crate::model::Session;
 
+type GenerationKey = Vec<Vec<(tantivy::index::SegmentId, u32)>>;
+
 struct CachedCounts {
-    raw_len_key: (usize, usize),
+    gen_key: GenerationKey,
     total: usize,
     by_agent: HashMap<String, usize>,
 }
@@ -80,19 +82,18 @@ impl SearchEngine {
     }
 
     /// Compute and cache deduped `(total, by_agent)` counts from columnar fast
-    /// fields (`known_sessions`) so per-frame TUI renders never decompress stored
-    /// conversation content.
+    /// fields (`known_sessions`), keyed by the exact Tantivy `(SegmentId, num_docs)`
+    /// generation across local and extra indexes so per-frame TUI renders never
+    /// decompress stored conversation content and never serve stale counts.
     fn cached_counts(&self) -> (usize, HashMap<String, usize>) {
-        let local_raw = self.index.total_len().unwrap_or(0);
-        let extras_raw: usize = self
-            .extras
-            .iter()
-            .map(|(_, idx)| idx.total_len().unwrap_or(0))
-            .sum();
-        let key = (local_raw, extras_raw);
+        let mut gen_key = Vec::with_capacity(1 + self.extras.len());
+        gen_key.push(self.index.generation_key().unwrap_or_default());
+        for (_, idx) in &self.extras {
+            gen_key.push(idx.generation_key().unwrap_or_default());
+        }
         if let Ok(guard) = self.counts_cache.lock()
             && let Some(cached) = guard.as_ref()
-            && cached.raw_len_key == key
+            && cached.gen_key == gen_key
         {
             return (cached.total, cached.by_agent.clone());
         }
@@ -112,7 +113,7 @@ impl SearchEngine {
         }
         if let Ok(mut guard) = self.counts_cache.lock() {
             *guard = Some(CachedCounts {
-                raw_len_key: key,
+                gen_key,
                 total,
                 by_agent: by_agent.clone(),
             });
@@ -262,13 +263,24 @@ impl SearchEngine {
                 .search_with_offset(query, agent_filter, directory_filter, offset, limit)
                 .map(|hits| hits.into_iter().map(|hit| hit.session).collect());
         }
-        let per_index_limit = if limit == usize::MAX {
-            None
-        } else {
-            Some(offset.saturating_add(limit).saturating_add(64))
-        };
-        let merged = self.merged_search(query, agent_filter, directory_filter, per_index_limit)?;
-        Ok(merged.into_iter().skip(offset).take(limit).collect())
+        if limit == usize::MAX {
+            let (merged, _) = self.merged_search(query, agent_filter, directory_filter, None)?;
+            return Ok(merged.into_iter().skip(offset).collect());
+        }
+        let need = offset.saturating_add(limit);
+        let mut k = need.max(1);
+        loop {
+            let (merged, any_truncated) =
+                self.merged_search(query, agent_filter, directory_filter, Some(k))?;
+            if merged.len() >= need || !any_truncated {
+                return Ok(merged.into_iter().skip(offset).take(limit).collect());
+            }
+            let next_k = k.saturating_mul(2);
+            if next_k == k {
+                return Ok(merged.into_iter().skip(offset).take(limit).collect());
+            }
+            k = next_k;
+        }
     }
 
     fn merged_search(
@@ -277,14 +289,18 @@ impl SearchEngine {
         agent_filter: Option<&str>,
         directory_filter: Option<&str>,
         per_index_limit: Option<usize>,
-    ) -> Result<Vec<Session>> {
+    ) -> Result<(Vec<Session>, bool)> {
         let mut by_key: HashMap<(String, String), (f32, Session)> = HashMap::new();
+        let mut any_truncated = false;
         let local_total = self.index.total_len().unwrap_or(0).max(1);
         let local_limit = per_index_limit.map_or(local_total, |n| n.min(local_total));
-        for hit in self
+        let local_hits = self
             .index
-            .search_with_offset(query, agent_filter, directory_filter, 0, local_limit)?
-        {
+            .search_with_offset(query, agent_filter, directory_filter, 0, local_limit)?;
+        if local_hits.len() >= local_limit && local_limit < local_total {
+            any_truncated = true;
+        }
+        for hit in local_hits {
             let key = (hit.session.agent.clone(), hit.session.id.clone());
             by_key.insert(key, (hit.score, hit.session));
         }
@@ -294,6 +310,9 @@ impl SearchEngine {
             if let Ok(hits) =
                 idx.search_with_offset(query, agent_filter, directory_filter, 0, cap)
             {
+                if hits.len() >= cap && cap < extra_total {
+                    any_truncated = true;
+                }
                 for mut hit in hits {
                     hit.session.origin = origin.clone();
                     let key = (hit.session.agent.clone(), hit.session.id.clone());
@@ -318,7 +337,7 @@ impl SearchEngine {
                     .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
             });
         }
-        Ok(ranked.into_iter().map(|(_, s)| s).collect())
+        Ok((ranked.into_iter().map(|(_, s)| s).collect(), any_truncated))
     }
 }
 
@@ -534,5 +553,63 @@ mod tests {
         let engine = SearchEngine::from_index(index);
 
         assert_eq!(result_ids(&engine, "date:!today"), vec!["before-today"]);
+    }
+
+    #[test]
+    fn extra_index_adaptive_top_k_survives_heavy_duplication() {
+        let temp = tempdir().unwrap();
+        let local = SessionIndex::open(temp.path().join("local")).unwrap();
+        let extra = SessionIndex::open(temp.path().join("extra")).unwrap();
+        let mut local_sessions = Vec::new();
+        let mut extra_sessions = Vec::new();
+        for i in 0..20 {
+            let id = format!("dup-{i:02}");
+            let age = ChronoDuration::seconds(i + 1);
+            local_sessions.push(session_at(&id, "claude", &id, "/work", "shared", age));
+            extra_sessions.push(session_at(&id, "claude", &id, "/work", "shared", age));
+        }
+        for i in 0..5 {
+            let id = format!("extra-only-{i}");
+            let age = ChronoDuration::seconds(100 + i);
+            extra_sessions.push(session_at(&id, "codex", &id, "/work", "unique", age));
+        }
+        local.rebuild(local_sessions).unwrap();
+        extra.rebuild(extra_sessions).unwrap();
+
+        let engine = SearchEngine::from_index_with_extras(local, vec![("box".into(), extra)]);
+        assert_eq!(engine.count_result("", None, None).unwrap(), 25);
+        let page = engine
+            .search_result_with_offset("", None, None, 0, 22)
+            .unwrap();
+        assert_eq!(page.len(), 22);
+        assert_eq!(page[20].id, "extra-only-0");
+        assert_eq!(page[21].id, "extra-only-1");
+    }
+
+    #[test]
+    fn extra_index_cached_counts_updates_on_same_count_replacement() {
+        let temp = tempdir().unwrap();
+        let local = SessionIndex::open(temp.path().join("local")).unwrap();
+        let extra = SessionIndex::open(temp.path().join("extra")).unwrap();
+        local
+            .rebuild(vec![session("a", "claude", "A", "/work", "one")])
+            .unwrap();
+        extra
+            .rebuild(vec![session("b", "pi", "B", "/work", "two")])
+            .unwrap();
+
+        let engine =
+            SearchEngine::from_index_with_extras(local.clone(), vec![("box".into(), extra)]);
+        assert_eq!(engine.total_len(), 2);
+        assert_eq!(engine.count_for_agent(Some("claude")), 1);
+        assert_eq!(engine.count_for_agent(Some("codex")), 0);
+
+        local
+            .rebuild(vec![session("c", "codex", "C", "/work", "three")])
+            .unwrap();
+        local.reload().unwrap();
+        assert_eq!(engine.total_len(), 2);
+        assert_eq!(engine.count_for_agent(Some("claude")), 0);
+        assert_eq!(engine.count_for_agent(Some("codex")), 1);
     }
 }
