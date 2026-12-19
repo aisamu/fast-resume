@@ -240,6 +240,7 @@ struct PiTranscript {
     session_id: String,
     directory: String,
     session_name: Option<String>,
+    session_name_ts: Option<DateTime<Local>>,
     first_user_message: String,
     messages: Vec<String>,
     message_count: usize,
@@ -248,11 +249,24 @@ struct PiTranscript {
 }
 
 impl PiTranscript {
-    /// Apply a rename; rows are chronological, so the latest one wins.
-    fn rename(&mut self, title: Option<String>) {
+    /// Apply a rename. oh-my-pi overwrites its line-1 `title` header in place
+    /// and copies older parent `title_change` rows verbatim on `/fork`, so
+    /// rows are not chronological by file order: when both timestamps are
+    /// present, an older copied row never overwrites a newer title.
+    fn rename(&mut self, title: Option<String>, ts: Option<DateTime<Local>>) {
         let title = title.unwrap_or_default();
-        if !title.trim().is_empty() {
-            self.session_name = Some(title.trim().to_string());
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let (Some(cur), Some(cand)) = (self.session_name_ts, ts)
+            && cand < cur
+        {
+            return;
+        }
+        self.session_name = Some(trimmed.to_string());
+        if ts.is_some() {
+            self.session_name_ts = ts;
         }
     }
 
@@ -265,12 +279,13 @@ impl PiTranscript {
                 if self.directory.is_empty() {
                     self.directory = row.cwd.unwrap_or_default();
                 }
+                let row_ts = parse_datetime(row.timestamp.as_deref().unwrap_or(""));
                 if self.header_timestamp.is_none() {
-                    self.header_timestamp = parse_datetime(row.timestamp.as_deref().unwrap_or(""));
+                    self.header_timestamp = row_ts;
                 }
                 // oh-my-pi and newer Pi record a user-set name on the header.
                 if row.title_source.as_deref() == Some("user") {
-                    self.rename(row.title);
+                    self.rename(row.title, row_ts);
                 }
             }
             // oh-my-pi's rename record. Only user-sourced titles name the
@@ -279,7 +294,12 @@ impl PiTranscript {
                 if row.source.as_deref() == Some("user")
                     || row.title_source.as_deref() == Some("user") =>
             {
-                self.rename(row.title);
+                let row_ts = row
+                    .updated_at
+                    .as_deref()
+                    .and_then(parse_datetime)
+                    .or_else(|| row.timestamp.as_deref().and_then(parse_datetime));
+                self.rename(row.title, row_ts);
             }
             "session_info" => {
                 let name = row.name.unwrap_or_default();
@@ -722,6 +742,7 @@ struct PiRow {
     id: Option<String>,
     cwd: Option<String>,
     timestamp: Option<String>,
+    updated_at: Option<String>,
     name: Option<String>,
     title: Option<String>,
     source: Option<String>,
@@ -752,6 +773,7 @@ impl<'de> Visitor<'de> for PiRowVisitor {
                 "id" => row.id = map.next_value::<LenientString>()?.0,
                 "cwd" => row.cwd = map.next_value::<LenientString>()?.0,
                 "timestamp" => row.timestamp = map.next_value::<LenientString>()?.0,
+                "updatedAt" => row.updated_at = map.next_value::<LenientString>()?.0,
                 "name" => row.name = map.next_value::<LenientString>()?.0,
                 "title" => row.title = map.next_value::<LenientString>()?.0,
                 "source" => row.source = map.next_value::<LenientString>()?.0,
@@ -1177,7 +1199,56 @@ mod tests {
     }
 
     #[test]
+    fn omp_fork_title_wins_over_older_copied_parent_title_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("2026-12-19T00-58-28-045Z_29eadf2e-24fd-457e-848e-c8b7edfdf456.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "type": "title",
+                    "v": 1,
+                    "title": "ds-1182/wallet-adjustment-event-quint-reverse",
+                    "source": "user",
+                    "updatedAt": "2026-12-19T00:58:28.045Z"
+                }),
+                json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": "29eadf2e-24fd-457e-848e-c8b7edfdf456",
+                    "timestamp": "2026-12-19T00:58:28.045Z",
+                    "cwd": "/repo/app",
+                    "title": "ds-1182/wallet-adjustment-event-quint-reverse",
+                    "titleSource": "user"
+                }),
+                json!({
+                    "type": "title_change",
+                    "timestamp": "2026-12-16T18:40:26.082Z",
+                    "title": "ds-1182/wallet-adjustment-event",
+                    "source": "user"
+                }),
+                json!({
+                    "type": "message",
+                    "timestamp": "2026-12-19T01:00:00.000Z",
+                    "message": {"role": "user", "content": "continue"}
+                }),
+            ],
+        );
+
+        let session = PiAdapter::omp(dir.path().to_path_buf())
+            .parse_session(&path)
+            .unwrap();
+        assert_eq!(
+            session.title,
+            "ds-1182/wallet-adjustment-event-quint-reverse"
+        );
+    }
+
+    #[test]
     fn omp_auto_title_changes_do_not_create_canonical_names() {
+
         let temp = tempdir().unwrap();
         fs::create_dir_all(temp.path().join("project")).unwrap();
         write_jsonl(
